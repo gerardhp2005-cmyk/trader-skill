@@ -1,0 +1,178 @@
+//@version=6
+// Trader Analyst + Screener + Risk (TradingView)
+// Lleva a TradingView la lógica de las skills trader-analyst, trader-screener y trader-risk:
+//  - Analyst: ingresos, márgenes, beneficio neto y BPA diluido del último trimestre, contra el mismo trimestre de hace un año.
+//  - Screener: comprueba tus reglas (crecimiento, margen operativo, BPA, PER) y dice cuál pasa o falla y por cuánto.
+//  - Risk: calcula la compra máxima que tus límites permiten (orden máxima, % máximo por posición, colchón de efectivo).
+// Datos fundamentales: los de TradingView (request.financial), no SEC EDGAR. Solo funciona con acciones que publican resultados.
+// Educativo, no es asesoramiento financiero. Un PASA es un filtro de números, no una recomendación de compra.
+indicator("Trader Analyst + Screener + Risk", shorttitle = "Trader ASR", overlay = true, max_labels_count = 200)
+
+// ───────── Entradas: reglas del screener (rules.example.json) ─────────
+grpS        = "Reglas del screener"
+minGrowth   = input.float(10.0, "Crecimiento mínimo de ingresos vs. año anterior (%)", group = grpS)
+minOpMargin = input.float(25.0, "Margen operativo mínimo (%)", group = grpS)
+needEps     = input.bool(true,  "Exigir BPA de los últimos 12 meses > 0", group = grpS)
+maxPe       = input.float(35.0, "PER máximo", group = grpS)
+missingMode = input.string("Falla", "Si falta un dato", options = ["Falla", "Se ignora"], group = grpS)
+
+// ───────── Entradas: límites de riesgo (config.example.json) ─────────
+grpR        = "Límites de riesgo"
+accountUsd  = input.float(5000.0, "Valor total de la cuenta", minval = 0, group = grpR)
+cashUsd     = input.float(5000.0, "Efectivo disponible", minval = 0, group = grpR)
+holdingUsd  = input.float(0.0,    "Ya tengo de este valor (importe)", minval = 0, group = grpR)
+bufferPct   = input.float(10.0,   "Colchón de efectivo (% de la cuenta)", minval = 0, group = grpR)
+maxPosPct   = input.float(25.0,   "Posición máxima (% de la cuenta)", minval = 0, group = grpR)
+maxOrderUsd = input.float(2000.0, "Orden máxima", minval = 0, group = grpR)
+minOrderUsd = input.float(5.0,    "Orden mínima", minval = 0, group = grpR)
+fractional  = input.bool(true,    "Permitir fracciones de acción", group = grpR)
+
+// ───────── Entradas: aspecto ─────────
+grpV        = "Aspecto"
+showLabels  = input.bool(true, "Etiqueta en cada publicación de resultados", group = grpV)
+tablePos    = input.string("Arriba a la derecha", "Posición de la tabla",
+                 options = ["Arriba a la derecha", "Arriba a la izquierda", "Abajo a la derecha", "Abajo a la izquierda"], group = grpV)
+
+// ───────── Datos fundamentales ─────────
+// gaps_on: el valor solo aparece en la barra en que se publica el trimestre, así podemos contar trimestres hacia atrás.
+fin(id, period, gaps) =>
+    request.financial(syminfo.tickerid, id, period, gaps, ignore_invalid_symbol = true, currency = syminfo.currency)
+
+revQ    = fin("TOTAL_REVENUE",              "FQ", barmerge.gaps_on)
+grossQ  = fin("GROSS_PROFIT",               "FQ", barmerge.gaps_on)
+opQ     = fin("OPER_INCOME",                "FQ", barmerge.gaps_on)
+netQ    = fin("NET_INCOME",                 "FQ", barmerge.gaps_on)
+epsQ    = fin("EARNINGS_PER_SHARE_DILUTED", "FQ", barmerge.gaps_on)
+epsTtm  = fin("EARNINGS_PER_SHARE_DILUTED", "TTM", barmerge.gaps_off)
+revTtm  = fin("TOTAL_REVENUE",              "TTM", barmerge.gaps_off)
+
+newQ = not na(revQ)
+
+// Trimestre actual (0) y el mismo trimestre de hace un año (4 publicaciones atrás)
+rev0  = ta.valuewhen(newQ, revQ, 0)
+rev4  = ta.valuewhen(newQ, revQ, 4)
+net0  = ta.valuewhen(newQ, netQ, 0)
+net4  = ta.valuewhen(newQ, netQ, 4)
+eps0  = ta.valuewhen(newQ, epsQ, 0)
+eps4  = ta.valuewhen(newQ, epsQ, 4)
+gro0  = ta.valuewhen(newQ, grossQ, 0)
+op0   = ta.valuewhen(newQ, opQ, 0)
+op1   = ta.valuewhen(newQ, opQ, 1)
+rev1  = ta.valuewhen(newQ, revQ, 1)
+qTime = ta.valuewhen(newQ, time, 0)
+
+pctChange(a, b) => na(a) or na(b) or b == 0 ? na : (a - b) / math.abs(b) * 100
+margin(x, r)    => na(x) or na(r) or r == 0 ? na : x / r * 100
+
+revYoY   = pctChange(rev0, rev4)
+netYoY   = pctChange(net0, net4)
+epsYoY   = pctChange(eps0, eps4)
+grossM   = margin(gro0, rev0)       // bancos y aseguradoras: sin margen bruto (vacío, no cero)
+opM      = margin(op0, rev0)
+opMPrev  = margin(op1, rev1)
+netM     = margin(net0, rev0)
+pe       = not na(epsTtm) and epsTtm > 0 ? close / epsTtm : na   // PER solo con BPA positivo
+eYield   = not na(epsTtm) and close > 0 ? epsTtm / close * 100 : na
+oneOff   = not na(net0) and not na(op0) and net0 > op0            // beneficio neto > operativo: hay partidas fuera del negocio
+
+// ───────── Screener ─────────
+skipMissing = missingMode == "Se ignora"
+
+// Devuelve 1 = pasa, 0 = falla, -1 = falta el dato y se ignora
+check(float v, bool ok) => na(v) ? (skipMissing ? -1 : 0) : (ok ? 1 : 0)
+
+cGrowth = check(revYoY, revYoY >= minGrowth)
+cOpM    = check(opM, opM >= minOpMargin)
+cEps    = needEps ? check(epsTtm, epsTtm > 0) : -1
+cPe     = check(pe, pe <= maxPe)
+
+passAll = cGrowth != 0 and cOpM != 0 and cEps != 0 and cPe != 0
+hasData = not na(rev0)
+
+// ───────── Risk: compra máxima permitida ─────────
+roomPos    = accountUsd * maxPosPct / 100 - holdingUsd
+roomCash   = cashUsd - accountUsd * bufferPct / 100
+maxBuy     = math.max(0.0, math.min(maxOrderUsd, math.min(roomPos, roomCash)))
+sharesRaw  = close > 0 ? maxBuy / close : 0.0
+shares     = fractional ? math.floor(sharesRaw * 1000) / 1000 : math.floor(sharesRaw)
+buyUsd     = shares * close
+riskBlocked = buyUsd < minOrderUsd
+limitName  = maxBuy == maxOrderUsd ? "orden máxima" : maxBuy == math.max(0.0, roomPos) ? "posición máxima" : "colchón de efectivo"
+
+// ───────── Formato ─────────
+fmtPct(v)   => na(v) ? "n/d" : (v >= 0 ? "+" : "") + str.tostring(v, "#.#") + "%"
+fmtM(v)     => na(v) ? "n/d" : str.tostring(v, "#.#") + "%"
+fmtNum(v)   =>
+    na(v) ? "n/d" : math.abs(v) >= 1e12 ? str.tostring(v / 1e12, "#.##") + " B" : math.abs(v) >= 1e9 ? str.tostring(v / 1e9, "#.##") + " mil M" : math.abs(v) >= 1e6 ? str.tostring(v / 1e6, "#.#") + " M" : str.tostring(v, "#,###")
+verdict(int c) => c == 1 ? "PASA" : c == 0 ? "FALLA" : "—"
+vColor(int c)  => c == 1 ? color.new(color.green, 20) : c == 0 ? color.new(color.red, 20) : color.new(color.gray, 40)
+
+// ───────── Etiquetas en cada publicación ─────────
+if showLabels and newQ and not na(revYoY)
+    label.new(bar_index, high, "Ingresos " + fmtPct(revYoY) + "\nBPA " + (na(epsQ) ? "n/d" : str.tostring(epsQ, "#.##")) + " (" + fmtPct(epsYoY) + ")",
+         style = label.style_label_down, size = size.small, textcolor = color.white,
+         color = revYoY >= minGrowth ? color.new(color.green, 30) : color.new(color.red, 30))
+
+// ───────── Tabla ─────────
+pos = switch tablePos
+    "Arriba a la izquierda" => position.top_left
+    "Abajo a la derecha"    => position.bottom_right
+    "Abajo a la izquierda"  => position.bottom_left
+    => position.top_right
+
+var table t = table.new(pos, 3, 20, bgcolor = color.new(color.black, 15), border_color = color.new(color.gray, 60), border_width = 1)
+
+row(int r, string a, string b, string c, color cc) =>
+    table.cell(t, 0, r, a, text_color = color.white, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, r, b, text_color = color.white, text_size = size.small, text_halign = text.align_right)
+    table.cell(t, 2, r, c, text_color = color.white, text_size = size.small, bgcolor = cc)
+
+if barstate.islast
+    table.clear(t, 0, 0, 2, 19)
+    noColor = color.new(color.black, 100)
+    hdr     = color.new(color.blue, 40)
+    table.cell(t, 0, 0, syminfo.ticker + "  ·  trimestre publicado " + (na(qTime) ? "n/d" : str.format_time(qTime, "yyyy-MM-dd", syminfo.timezone)),
+         text_color = color.white, text_size = size.small, bgcolor = hdr)
+    table.merge_cells(t, 0, 0, 2, 0)
+    if not hasData
+        table.cell(t, 0, 1, "Sin datos fundamentales para este símbolo (solo acciones).", text_color = color.orange, text_size = size.small)
+        table.merge_cells(t, 0, 1, 2, 1)
+    else
+        // Analyst
+        row(1,  "Ingresos trimestre",      fmtNum(rev0),  fmtPct(revYoY) + " a/a", noColor)
+        row(2,  "Ingresos 12 meses",       fmtNum(revTtm), "", noColor)
+        row(3,  "Beneficio neto",          fmtNum(net0),  fmtPct(netYoY) + " a/a", noColor)
+        row(4,  "BPA diluido trimestre",   na(eps0) ? "n/d" : str.tostring(eps0, "#.##"), fmtPct(epsYoY) + " a/a", noColor)
+        row(5,  "BPA diluido 12 meses",    na(epsTtm) ? "n/d" : str.tostring(epsTtm, "#.##"), "", noColor)
+        row(6,  "Margen bruto",            fmtM(grossM), "", noColor)
+        row(7,  "Margen operativo",        fmtM(opM), na(opM) or na(opMPrev) ? "" : fmtPct(opM - opMPrev) + " pts t/t", noColor)
+        row(8,  "Margen neto",             fmtM(netM), "", noColor)
+        row(9,  "PER / rentab. beneficio", na(pe) ? "n/d" : str.tostring(pe, "#.#"), fmtM(eYield), noColor)
+        nextRow = 10
+        if oneOff
+            table.cell(t, 0, nextRow, "Aviso: beneficio neto > operativo (partidas fuera del negocio)", text_color = color.orange, text_size = size.tiny)
+            table.merge_cells(t, 0, nextRow, 2, nextRow)
+            nextRow += 1
+        // Screener
+        table.cell(t, 0, nextRow, "Screener", text_color = color.white, text_size = size.small, bgcolor = hdr)
+        table.cell(t, 1, nextRow, "valor", text_color = color.white, text_size = size.small, bgcolor = hdr)
+        table.cell(t, 2, nextRow, passAll ? "PASA" : "FALLA", text_color = color.white, text_size = size.small,
+             bgcolor = passAll ? color.new(color.green, 0) : color.new(color.red, 0))
+        row(nextRow + 1, "Crec. ingresos ≥ " + str.tostring(minGrowth) + "%", fmtPct(revYoY), verdict(cGrowth), vColor(cGrowth))
+        row(nextRow + 2, "Margen operativo ≥ " + str.tostring(minOpMargin) + "%", fmtM(opM), verdict(cOpM), vColor(cOpM))
+        row(nextRow + 3, "BPA 12 meses > 0", na(epsTtm) ? "n/d" : str.tostring(epsTtm, "#.##"), verdict(cEps), vColor(cEps))
+        row(nextRow + 4, "PER ≤ " + str.tostring(maxPe), na(pe) ? "n/d" : str.tostring(pe, "#.#"), verdict(cPe), vColor(cPe))
+        // Risk
+        r0 = nextRow + 5
+        table.cell(t, 0, r0, "Riesgo: compra máxima", text_color = color.white, text_size = size.small, bgcolor = hdr)
+        table.merge_cells(t, 0, r0, 1, r0)
+        table.cell(t, 2, r0, riskBlocked ? "BLOQUEA" : "OK", text_color = color.white, text_size = size.small,
+             bgcolor = riskBlocked ? color.new(color.red, 0) : color.new(color.green, 0))
+        row(r0 + 1, "Importe máximo", str.tostring(buyUsd, "#,###.##") + " " + syminfo.currency, "límite: " + limitName, noColor)
+        row(r0 + 2, "Acciones a " + str.tostring(close, format.mintick), str.tostring(shares, fractional ? "#.###" : "#"), "", noColor)
+
+// ───────── Alertas ─────────
+passNow  = hasData and passAll
+alertcondition(passNow and not passNow[1], "Empieza a pasar el screener", "{{ticker}} ahora PASA tus reglas del screener")
+alertcondition(not passNow and passNow[1], "Deja de pasar el screener",   "{{ticker}} ya NO pasa tus reglas del screener")
+alertcondition(newQ, "Nuevos resultados trimestrales", "{{ticker}} ha publicado resultados trimestrales")
