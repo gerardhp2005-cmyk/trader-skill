@@ -14,7 +14,7 @@ minGrowth   = input.float(10.0, "Crecimiento mínimo de ingresos vs. año anteri
 minOpMargin = input.float(25.0, "Margen operativo mínimo (%)", group = grpS)
 needEps     = input.bool(true,  "Exigir BPA de los últimos 12 meses > 0", group = grpS)
 maxPe       = input.float(35.0, "PER máximo", group = grpS)
-missingMode = input.string("Falla", "Si falta un dato", options = ["Falla", "Se ignora"], group = grpS)
+missingMode = input.string("Se ignora", "Si falta un dato", options = ["Se ignora", "Falla"], group = grpS)
 
 // ───────── Entradas: límites de riesgo (config.example.json) ─────────
 grpR        = "Límites de riesgo"
@@ -38,28 +38,29 @@ tablePos    = input.string("Arriba a la derecha", "Posición de la tabla",
 fin(id, period, gaps) =>
     request.financial(syminfo.tickerid, id, period, gaps, ignore_invalid_symbol = true, currency = syminfo.currency)
 
-revQ    = fin("TOTAL_REVENUE",              "FQ", barmerge.gaps_on)
-grossQ  = fin("GROSS_PROFIT",               "FQ", barmerge.gaps_on)
-opQ     = fin("OPER_INCOME",                "FQ", barmerge.gaps_on)
-netQ    = fin("NET_INCOME",                 "FQ", barmerge.gaps_on)
-epsQ    = fin("EARNINGS_PER_SHARE_DILUTED", "FQ", barmerge.gaps_on)
 epsTtm  = fin("EARNINGS_PER_SHARE_DILUTED", "TTM", barmerge.gaps_off)
 revTtm  = fin("TOTAL_REVENUE",              "TTM", barmerge.gaps_off)
 
-newQ = not na(revQ)
+// Para comparar con el mismo trimestre del año anterior hacen falta 5 publicaciones.
+// Un gráfico intradía no llega tan atrás, así que el histórico trimestral se calcula
+// sobre barras semanales (años de historia) sea cual sea la temporalidad del gráfico.
+quarterly() =>
+    revQ   = fin("TOTAL_REVENUE",              "FQ", barmerge.gaps_on)
+    grossQ = fin("GROSS_PROFIT",               "FQ", barmerge.gaps_on)
+    opQ    = fin("OPER_INCOME",                "FQ", barmerge.gaps_on)
+    netQ   = fin("NET_INCOME",                 "FQ", barmerge.gaps_on)
+    epsQ   = fin("EARNINGS_PER_SHARE_DILUTED", "FQ", barmerge.gaps_on)
+    nq     = not na(revQ)
+    [ta.valuewhen(nq, revQ, 0), ta.valuewhen(nq, revQ, 1), ta.valuewhen(nq, revQ, 4),
+     ta.valuewhen(nq, netQ, 0), ta.valuewhen(nq, netQ, 4),
+     ta.valuewhen(nq, epsQ, 0), ta.valuewhen(nq, epsQ, 4),
+     ta.valuewhen(nq, grossQ, 0), ta.valuewhen(nq, opQ, 0), ta.valuewhen(nq, opQ, 1),
+     ta.valuewhen(nq, time, 0)]
 
-// Trimestre actual (0) y el mismo trimestre de hace un año (4 publicaciones atrás)
-rev0  = ta.valuewhen(newQ, revQ, 0)
-rev4  = ta.valuewhen(newQ, revQ, 4)
-net0  = ta.valuewhen(newQ, netQ, 0)
-net4  = ta.valuewhen(newQ, netQ, 4)
-eps0  = ta.valuewhen(newQ, epsQ, 0)
-eps4  = ta.valuewhen(newQ, epsQ, 4)
-gro0  = ta.valuewhen(newQ, grossQ, 0)
-op0   = ta.valuewhen(newQ, opQ, 0)
-op1   = ta.valuewhen(newQ, opQ, 1)
-rev1  = ta.valuewhen(newQ, revQ, 1)
-qTime = ta.valuewhen(newQ, time, 0)
+histTf = timeframe.in_seconds(timeframe.period) > timeframe.in_seconds("1W") ? timeframe.period : "1W"
+[rev0, rev1, rev4, net0, net4, eps0, eps4, gro0, op0, op1, qTime] = request.security(syminfo.tickerid, histTf, quarterly())
+
+newQ = ta.change(qTime) != 0 and not na(qTime[1])   // primera barra del gráfico con un trimestre nuevo
 
 pctChange(a, b) => na(a) or na(b) or b == 0 ? na : (a - b) / math.abs(b) * 100
 margin(x, r)    => na(x) or na(r) or r == 0 ? na : x / r * 100
@@ -83,10 +84,11 @@ check(float v, bool ok) => na(v) ? (skipMissing ? -1 : 0) : (ok ? 1 : 0)
 
 cGrowth = check(revYoY, revYoY >= minGrowth)
 cOpM    = check(opM, opM >= minOpMargin)
-cEps    = needEps ? check(epsTtm, epsTtm > 0) : -1
+cEps    = needEps ? check(epsTtm, epsTtm > 0) : -2
 cPe     = check(pe, pe <= maxPe)
 
 passAll = cGrowth != 0 and cOpM != 0 and cEps != 0 and cPe != 0
+partial = cGrowth == -1 or cOpM == -1 or cEps == -1 or cPe == -1   // pasa, pero sin poder comprobar alguna regla
 hasData = not na(rev0)
 
 // ───────── Risk: compra máxima permitida ─────────
@@ -104,12 +106,12 @@ fmtPct(v)   => na(v) ? "n/d" : (v >= 0 ? "+" : "") + str.tostring(v, "#.#") + "%
 fmtM(v)     => na(v) ? "n/d" : str.tostring(v, "#.#") + "%"
 fmtNum(v)   =>
     na(v) ? "n/d" : math.abs(v) >= 1e12 ? str.tostring(v / 1e12, "#.##") + " B" : math.abs(v) >= 1e9 ? str.tostring(v / 1e9, "#.##") + " mil M" : math.abs(v) >= 1e6 ? str.tostring(v / 1e6, "#.#") + " M" : str.tostring(v, "#,###")
-verdict(int c) => c == 1 ? "PASA" : c == 0 ? "FALLA" : "—"
+verdict(int c) => c == 1 ? "PASA" : c == 0 ? "FALLA" : "SIN DATOS"
 vColor(int c)  => c == 1 ? color.new(color.green, 20) : c == 0 ? color.new(color.red, 20) : color.new(color.gray, 40)
 
 // ───────── Etiquetas en cada publicación ─────────
 if showLabels and newQ and not na(revYoY)
-    label.new(bar_index, high, "Ingresos " + fmtPct(revYoY) + "\nBPA " + (na(epsQ) ? "n/d" : str.tostring(epsQ, "#.##")) + " (" + fmtPct(epsYoY) + ")",
+    label.new(bar_index, high, "Ingresos " + fmtPct(revYoY) + "\nBPA " + (na(eps0) ? "n/d" : str.tostring(eps0, "#.##")) + " (" + fmtPct(epsYoY) + ")",
          style = label.style_label_down, size = size.small, textcolor = color.white,
          color = revYoY >= minGrowth ? color.new(color.green, 30) : color.new(color.red, 30))
 
@@ -156,12 +158,16 @@ if barstate.islast
         // Screener
         table.cell(t, 0, nextRow, "Screener", text_color = color.white, text_size = size.small, bgcolor = hdr)
         table.cell(t, 1, nextRow, "valor", text_color = color.white, text_size = size.small, bgcolor = hdr)
-        table.cell(t, 2, nextRow, passAll ? "PASA" : "FALLA", text_color = color.white, text_size = size.small,
-             bgcolor = passAll ? color.new(color.green, 0) : color.new(color.red, 0))
+        table.cell(t, 2, nextRow, passAll ? (partial ? "PASA*" : "PASA") : "FALLA", text_color = color.white, text_size = size.small,
+             bgcolor = passAll ? (partial ? color.new(color.olive, 0) : color.new(color.green, 0)) : color.new(color.red, 0))
         row(nextRow + 1, "Crec. ingresos ≥ " + str.tostring(minGrowth) + "%", fmtPct(revYoY), verdict(cGrowth), vColor(cGrowth))
         row(nextRow + 2, "Margen operativo ≥ " + str.tostring(minOpMargin) + "%", fmtM(opM), verdict(cOpM), vColor(cOpM))
-        row(nextRow + 3, "BPA 12 meses > 0", na(epsTtm) ? "n/d" : str.tostring(epsTtm, "#.##"), verdict(cEps), vColor(cEps))
+        row(nextRow + 3, "BPA 12 meses > 0", na(epsTtm) ? "n/d" : str.tostring(epsTtm, "#.##"), cEps == -2 ? "—" : verdict(cEps), vColor(cEps))
         row(nextRow + 4, "PER ≤ " + str.tostring(maxPe), na(pe) ? "n/d" : str.tostring(pe, "#.#"), verdict(cPe), vColor(cPe))
+        if passAll and partial
+            table.cell(t, 0, nextRow + 5, "* pasa, pero falta algún dato (SIN DATOS)", text_color = color.orange, text_size = size.tiny)
+            table.merge_cells(t, 0, nextRow + 5, 2, nextRow + 5)
+            nextRow += 1
         // Risk
         r0 = nextRow + 5
         table.cell(t, 0, r0, "Riesgo: compra máxima", text_color = color.white, text_size = size.small, bgcolor = hdr)
